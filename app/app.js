@@ -3,7 +3,8 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/fireba
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail, sendEmailVerification, signOut } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import { getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc, getDoc, getDocs, getDocsFromCache, setDoc, deleteDoc, onSnapshot, writeBatch, serverTimestamp, query, where, Timestamp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { FIREBASE_CONFIG, ADMIN_EMAIL, SPOTIFY_CLIENT_ID, REDIRECT_URI } from "./config.js";
-import { lireExport, parMois, fusionner, indexer, chercher, resumeMorceau, statistiques, retrouvailles, retirerRemplacees, filtrerNouvelles, norm, moisDe } from "./historique.js";
+import { lireExport, parMois, fusionner, indexer, chercher, resumeMorceau, statistiques, retrouvailles, retirerRemplacees, filtrerNouvelles, encoder, decoder, lireRecentes, norm, moisDe } from "./historique.js";
+import { creerPages } from "./pages.js";
 
 const fb = initializeApp(FIREBASE_CONFIG);
 const auth = getAuth(fb); auth.languageCode = "fr";
@@ -11,7 +12,7 @@ const db = (() => { try { return initializeFirestore(fb, { localCache: persisten
 
 // ---------- état ----------
 const S = {
-  user: null, moi: null, membres: [], reglages: {}, coeurs: new Map(), notes: new Map(), mois: new Map(), ix: { morceaux: new Map(), ecoutes: [] },
+  user: null, moi: null, membres: [], reglages: {}, coeurs: new Map(), recus: new Map(), envoyes: new Map(), notes: new Map(), mois: new Map(), ix: { morceaux: new Map(), ecoutes: [] },
   unsub: [], fip: { station: lsGet("fb-station") || "FIP", jour: 0, heure: "" }, q: "", an: String(new Date().getFullYear()), carnet: "tous", genres: null
 };
 const $app = document.getElementById("app");
@@ -45,7 +46,7 @@ const pochette = (img, cle, lien) => img ? `<a class="pochette" href="${lien}" a
 function nav(actif) {
   $nav.hidden = false;
   $nav.innerHTML = [["", "radio", "FIP"], ["journal", "loupe", "Journal"], ["stats", "stats", "Stats"], ["carnet", "coeur", "Carnet"]]
-    .map(([r, i, l]) => `<a href="#/${r}" class="${actif === r ? "on" : ""}" ${actif === r ? 'aria-current="page"' : ""}>${svg(i)}${l}</a>`).join("");
+    .map(([r, i, l]) => `<a href="#/${r}" class="${actif === r ? "on" : ""}" ${actif === r ? 'aria-current="page"' : ""}>${svg(i)}${l}${r === "carnet" && P.nonLus() ? '<b class="badge" role="img" aria-label="nouveau morceau reçu"></b>' : ""}</a>`).join("");
 }
 const entete = (titre, droite = "") => `<div class="ligne ecart"><div class="marque">${disque()}<span>Face B</span></div>${droite}</div>${titre ? `<h1>${titre}</h1>` : ""}`;
 const boutonReglages = () => `<a class="btn" href="#/reglages" aria-label="Réglages" style="padding:0 12px">${svg("reglages", 18)}</a>`;
@@ -68,7 +69,18 @@ async function spJetonPost(params) {
   if (!r.ok) throw new Error(j.error_description || j.error || "Spotify " + r.status);
   const ancien = lsGet("fb-sp") || {};
   const o = { access: j.access_token, refresh: j.refresh_token || ancien.refresh, exp: Date.now() + (j.expires_in - 60) * 1000 };
-  lsSet("fb-sp", o); return o;
+  lsSet("fb-sp", o); if (S.moi) await spSauverJeton(); return o;
+}
+// Le jeton est commun à tous les appareils et à la synchronisation automatique : Firestore garde la version à jour.
+const spRef = () => doc(db, "fb_users", S.user.uid, "prive", "spotify");
+async function spAdopter() {
+  const d = (await getDoc(spRef())).data() || {}; S.sync = d;
+  if (lsGet("fb-sp-neuf")) { localStorage.removeItem("fb-sp-neuf"); await spSauverJeton(); return false; }
+  const l = lsGet("fb-sp");
+  if (d.refresh && !d.erreur) { if (d.refresh === l?.refresh && (l.exp || 0) >= (d.exp || 0)) return false; lsSet("fb-sp", { access: d.access || null, refresh: d.refresh, exp: d.access ? d.exp || 0 : 0 }); return d.refresh !== l?.refresh; }
+  if (d.erreur || d.refresh === null) { localStorage.removeItem("fb-sp"); return false; }
+  if (l?.refresh) await spSauverJeton();
+  return false;
 }
 // retour de Spotify après l'autorisation (?code=…)
 async function spRetour() {
@@ -78,19 +90,28 @@ async function spRetour() {
   history.replaceState(null, "", REDIRECT_URI + "#/reglages");
   if (p.has("error")) { toast("Connexion à Spotify annulée."); return; }
   if (!pk || pk.etat !== p.get("state")) { toast("Connexion à Spotify refusée (réponse inattendue). Réessayez."); return; }
-  try { await spJetonPost({ grant_type: "authorization_code", code: p.get("code"), redirect_uri: REDIRECT_URI, code_verifier: pk.verif }); toast("Spotify est connecté."); if (S.moi) { spSauverJeton(); rendre(); synchroRecentes().catch(() => { }); } }
-  catch (e) { toast("Connexion à Spotify impossible : " + e.message, 7000); }
+  try { lsSet("fb-sp-neuf", 1); await spJetonPost({ grant_type: "authorization_code", code: p.get("code"), redirect_uri: REDIRECT_URI, code_verifier: pk.verif }); toast("Spotify est connecté."); if (S.moi) { localStorage.removeItem("fb-sp-neuf"); rendre(); synchroRecentes().catch(() => { }); } }
+  catch (e) { localStorage.removeItem("fb-sp-neuf"); toast("Connexion à Spotify impossible : " + e.message, 7000); }
   sessionStorage.removeItem("fb-pkce");
 }
 const spConnecte = () => !!(lsGet("fb-sp") || {}).refresh;
 async function spJeton() {
   const o = lsGet("fb-sp"); if (!o?.refresh) throw new Error("Spotify n'est pas connecté.");
   if (o.access && Date.now() < o.exp) return o.access;
-  return (await spJetonPost({ grant_type: "refresh_token", refresh_token: o.refresh })).access;
+  // un seul renouvellement à la fois : Spotify change le jeton à chaque fois
+  return (spJeton.p ||= (async () => {
+    try { return (await spJetonPost({ grant_type: "refresh_token", refresh_token: o.refresh })).access; }
+    catch (e) {
+      if (S.moi && await spAdopter()) { const n = lsGet("fb-sp"); return n.access && Date.now() < n.exp ? n.access : (await spJetonPost({ grant_type: "refresh_token", refresh_token: n.refresh })).access; }
+      if (/revoked|invalid|expired/i.test(e.message)) throw new Error("Spotify demande de vous reconnecter (Réglages).");
+      throw e;
+    }
+  })().finally(() => { spJeton.p = null; }));
 }
 async function sp(chemin, opts = {}, essai = 0) {
   const r = await fetch("https://api.spotify.com/v1" + chemin, { ...opts, headers: { Authorization: "Bearer " + await spJeton(), ...(opts.body ? { "Content-Type": "application/json" } : {}) } });
   if (r.status === 401 && essai < 1) { const o = lsGet("fb-sp"); if (o) { o.exp = 0; lsSet("fb-sp", o); } return sp(chemin, opts, essai + 1); }
+  if (r.status === 429 && (+r.headers.get("Retry-After") || 2) > 20) throw new Error("Spotify limite les demandes pour l'instant. Réessayez plus tard.");
   if (r.status === 429 && essai < 3) { await new Promise((ok) => setTimeout(ok, (+r.headers.get("Retry-After") || 2) * 1000)); return sp(chemin, opts, essai + 1); }
   if (r.status === 403) throw new Error("Spotify refuse l'accès (compte non autorisé dans l'appli développeur ?)");
   if (!r.ok) throw new Error("Spotify " + r.status);
@@ -115,10 +136,10 @@ async function spPlaylist() {
   await setDoc(ref, { playlist: p.id }, { merge: true });
   return p.id;
 }
-// garde une copie du jeton de rafraîchissement côté serveur (pour une future synchro automatique quotidienne)
+// enregistre le jeton à jour pour les autres appareils et la synchronisation automatique
 async function spSauverJeton() {
   const o = lsGet("fb-sp"); if (!o?.refresh || !S.user) return;
-  try { await setDoc(doc(db, "fb_users", S.user.uid, "prive", "spotify"), { refresh: o.refresh, majLe: serverTimestamp() }, { merge: true }); } catch { }
+  try { await setDoc(doc(db, "fb_users", S.user.uid, "prive", "spotify"), { refresh: o.refresh, access: o.access || null, exp: o.exp || 0, erreur: null, majLe: serverTimestamp() }, { merge: true }); } catch { }
 }
 
 // ================= RADIO FRANCE =================
@@ -153,13 +174,6 @@ async function grille(station, debut, fin) {
 }
 
 // ================= HISTORIQUE (stockage par mois) =================
-// Firestore n'accepte pas les tableaux de tableaux : chaque mois est stocké en deux textes compacts.
-const SEP = "\u001f";
-const encoder = (o) => ({ p: o.p.map((x) => x.join(",")).join(";"), d: Object.entries(o.d).map(([id, v]) => [id, ...v].map((s) => String(s).replace(/[\u001e\u001f]/g, " ")).join(SEP)).join("\u001e") });
-const decoder = (data) => ({
-  p: (data.p || "").split(";").filter(Boolean).map((s) => { const [ts, id, ms, src] = s.split(","); return src ? [+ts, id, +ms, src] : [+ts, id, +ms]; }),
-  d: Object.fromEntries((data.d || "").split("\u001e").filter(Boolean).map((s) => { const [id, t, a, al] = s.split(SEP); return [id, [t, a, al]]; }))
-});
 const plusRecent = (docs) => { let m = 0; for (const d of docs) { const t = d.data().majLe?.toMillis?.() || 0; if (t > m) m = t; } return m; };
 async function chargerHistorique() {
   const ref = collection(db, "fb_users", S.user.uid, "mois");
@@ -173,6 +187,8 @@ async function chargerHistorique() {
   S.ix = indexer([...S.mois.values()]);
 }
 async function enregistrerEcoutes(toutes, progres, plages = []) {
+  // relit d'abord ce que la synchronisation automatique ou un autre appareil a pu ajouter entre-temps
+  await chargerHistorique();
   const groupes = parMois(filtrerNouvelles(toutes, S.ix.ecoutes)); let ajouts = 0, remplacees = 0;
   const nettoyes = new Map();
   if (plages.length) for (const [k, o] of S.mois) { const r = retirerRemplacees(o, plages); if (r.retires) { nettoyes.set(k, r); remplacees += r.retires; } }
@@ -188,6 +204,8 @@ async function enregistrerEcoutes(toutes, progres, plages = []) {
     await lot.commit(); progres?.(Math.min(i + 8, cles.length), cles.length);
   }
   S.ix = indexer([...S.mois.values()]);
+  // fin de la période couverte par les exports, pour que la synchronisation automatique ne crée pas de doublons
+  if (plages.length) { const f = S.ix.ecoutes.filter((x) => x[3] === "e").at(-1); if (f) await setDoc(spRef(), { finExport: { ts: f[0], id: f[1] } }, { merge: true }); }
   return { ajouts, remplacees };
 }
 // dernières écoutes (Spotify n'en donne que 50 : à ouvrir au moins une fois par jour, ou voir la synchro automatique)
@@ -196,7 +214,7 @@ async function synchroRecentes() {
   const apres = lsGet("fb-sp-apres") || 0;
   const r = await sp(`/me/player/recently-played?limit=50${apres ? "&after=" + apres : ""}`);
   const items = r?.items || []; if (!items.length) return 0;
-  const ecoutes = items.filter((x) => x.track?.id).map((x) => ({ ts: Math.floor(Date.parse(x.played_at) / 1000), id: x.track.id, ms: x.track.duration_ms || 0, t: x.track.name, a: (x.track.artists || []).map((a) => a.name)[0] || "", al: x.track.album?.name || "" }));
+  const ecoutes = lireRecentes(items);
   const { ajouts: n } = await enregistrerEcoutes(ecoutes);
   lsSet("fb-sp-apres", Math.max(...items.map((x) => Date.parse(x.played_at))));
   return n;
@@ -271,20 +289,25 @@ async function demarrer() {
   const [mem, reg] = await Promise.all([getDocs(collection(db, "fb_membres")), getDoc(doc(db, "fb_config", "reglages"))]);
   S.membres = mem.docs.map((d) => ({ uid: d.id, ...d.data() })).sort((a, b) => (a.uid === S.user.uid ? -1 : b.uid === S.user.uid ? 1 : a.nom.localeCompare(b.nom)));
   S.reglages = reg.exists() ? reg.data() : {};
-  S.unsub.push(onSnapshot(collection(db, "fb_coeurs"), (s) => { S.coeurs = new Map(s.docs.map((d) => [d.id, { id: d.id, ...d.data() }])); if (["", "carnet", "f"].includes(route().v)) rendre(); }));
-  S.unsub.push(onSnapshot(collection(db, "fb_notes"), (s) => { S.notes = new Map(s.docs.map((d) => [d.id, d.data()])); if (["f", "carnet"].includes(route().v)) rendre(); }));
+  S.unsub.push(onSnapshot(collection(db, "fb_coeurs"), (s) => { S.coeurs = new Map(s.docs.map((d) => [d.id, { id: d.id, ...d.data() }])); if (["", "carnet", "f", "deux"].includes(route().v)) rendre(); P.majDeux(); }));
+  S.unsub.push(onSnapshot(collection(db, "fb_notes"), (s) => { S.notes = new Map(s.docs.map((d) => [d.id, d.data()])); if (["f", "carnet", "album"].includes(route().v)) rendre(); }));
   try { await chargerHistorique(); } catch (e) { console.error(e); }
-  spSauverJeton();
+  try { await spAdopter(); } catch (e) { console.warn(e.message); }
+  const envois = (champ, cible) => S.unsub.push(onSnapshot(query(collection(db, "fb_envois"), where(champ, "==", S.user.uid)), (s) => { S[cible] = new Map(s.docs.map((d) => [d.id, { id: d.id, ...d.data() }])); if (["", "carnet", "deux", "pourtoi"].includes(route().v)) rendre(); }, () => { }));
+  envois("a", "recus"); envois("de", "envoyes");
+  P.majDeux(); P.majGouts();
   rendre();
   synchroRecentes().then((n) => { if (n) { toast(`${n} nouvelle${n > 1 ? "s" : ""} écoute${n > 1 ? "s" : ""} ajoutée${n > 1 ? "s" : ""} au journal.`); if (["journal", "stats"].includes(route().v)) rendre(); } }).catch((e) => console.warn(e));
 }
+
+const P = creerPages({ S, $app, db, sp, spConnecte, esc, virg, dateFr, heureFr, ilYa, svg, couleur, entete, boutonReglages, nav, toast, lsGet, lsSet, cleMorceau, nomDe, autres, rendre: () => rendre() });
 
 // ================= ROUTES =================
 function route() { const h = location.hash.replace(/^#\/?/, ""); const [chemin, qs] = h.split("?"); const [v, ...reste] = chemin.split("/"); return { v: v || "", id: decodeURIComponent(reste.join("/")), p: new URLSearchParams(qs || "") }; }
 function rendre() {
   if (!S.moi) return;
   const r = route();
-  const vues = { "": vueFip, f: vueFiche, journal: vueJournal, stats: vueStats, carnet: vueCarnet, reglages: vueReglages };
+  const vues = { "": vueFip, f: vueFiche, journal: vueJournal, stats: vueStats, carnet: vueCarnet, reglages: vueReglages, ...P.vues };
   (vues[r.v] || vueFip)(r);
 }
 window.addEventListener("hashchange", () => { rendre(); window.scrollTo(0, 0); });
@@ -372,8 +395,9 @@ async function vueFiche(r) {
       <div style="position:absolute;left:44%;top:12px;width:206px;height:206px;border-radius:50%;background:#0b0907;border:1px solid #3a3128;display:flex;align-items:center;justify-content:center"><div style="width:64px;height:64px;border-radius:50%;background:var(--label);display:flex;align-items:center;justify-content:center;box-shadow:0 0 0 36px #120f0c,0 0 0 37px #241e18"><div style="width:8px;height:8px;border-radius:50%;background:#17130f"></div></div></div>
       <div id="poch" style="position:absolute;left:4%;top:0;width:220px;height:220px;border-radius:6px;background:${couleur(cle)};overflow:hidden;display:flex;align-items:flex-end;padding:14px">${info.image ? `<img src="${esc(info.image)}" alt="" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover">` : `<span style="font-family:'Bricolage Grotesque',sans-serif;font-weight:700;font-size:22px;color:#17130f;line-height:1">${esc(info.album || info.titre)}</span>`}</div>
     </div>
-    <div><h1>${esc(info.titre)}</h1><div class="doux">${esc(info.artiste)}${info.album ? ` · <i>${esc(info.album)}</i>` : ""}${info.annee ? " · " + esc(String(info.annee).slice(0, 4)) : ""}</div>${quiAime.length ? `<div class="petit pale">Aimé par ${esc(quiAime.join(" et "))}</div>` : ""}</div>
+    <div><h1>${esc(info.titre)}</h1><div class="doux"><a href="${P.lienArtiste(S.ix.morceaux.get(info.spotifyId)?.a || info.artiste.split(", ")[0])}">${esc(info.artiste)}</a>${info.album ? ` · ${info.spotifyId ? `<a href="#/albumde/${info.spotifyId}"><i>${esc(info.album)}</i></a>` : `<i>${esc(info.album)}</i>`}` : ""}${info.annee ? " · " + esc(String(info.annee).slice(0, 4)) : ""}</div>${quiAime.length ? `<div class="petit pale">Aimé par ${esc(quiAime.join(" et "))}</div>` : ""}</div>
     <a class="btn plein" href="${lien}" target="_blank" rel="noopener">${svg("lecture", 18, true)}Écouter sur Spotify</a>
+    ${autres().length && info.spotifyId ? `<button class="btn" id="envoyer">Envoyer${autres().length === 1 ? " à " + esc(autres()[0].nom) : ""}</button>` : ""}
     <div class="carte"><div class="ligne ecart"><b>Ma note</b><span class="petit" style="color:var(--or)">${ma ? ma + "/10" : "Pas encore noté"}</span></div>
       <div class="notes">${Array.from({ length: 10 }, (_, i) => `<button data-n="${i + 1}" class="${i + 1 <= ma ? "on" : ""}" aria-label="Note ${i + 1} sur 10" aria-pressed="${i + 1 === ma}">${i + 1}</button>`).join("")}</div>
       ${autres().length ? `<div class="petit doux">${autres().map((m) => `${esc(m.nom)} : ${notes[m.uid] ? notes[m.uid] + "/10" : "pas encore noté"}`).join(" · ")}</div>` : ""}</div>
@@ -383,6 +407,7 @@ async function vueFiche(r) {
     const v = +b.dataset.n; const nv = v === ma ? 0 : v;
     try { await setDoc(doc(db, "fb_notes", noteId), { titre: info.titre, artiste: info.artiste, album: info.album || "", spotifyId: info.spotifyId || null, notes: { ...notes, [S.user.uid]: nv }, majLe: serverTimestamp() }, { merge: true }); if (noteId !== noteCle && S.notes.has(noteCle)) await deleteDoc(doc(db, "fb_notes", noteCle)); } catch { toast("Note non enregistrée."); }
   });
+  const ev = document.getElementById("envoyer"); if (ev) ev.onclick = () => { S.aEnvoyer = { spotifyId: info.spotifyId, titre: info.titre, artiste: info.artiste, album: info.album || "", image: info.image || null }; location.hash = "#/envoyer"; };
   const rt = document.getElementById("retirer"); if (rt) rt.onclick = async () => { await deleteDoc(doc(db, "fb_coeurs", S.user.uid + "_" + c.find((x) => x.uid === S.user.uid).cle)); toast("Retiré de vos coups de cœur."); history.back(); };
   // pochette depuis Spotify si elle manque
   if (!info.image && info.spotifyId && spConnecte()) sp(`/tracks/${info.spotifyId}`).then((t) => { const u = t?.album?.images?.[1]?.url || t?.album?.images?.[0]?.url; const p = document.getElementById("poch"); if (u && p) p.innerHTML = `<img src="${esc(u)}" alt="" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover">`; }).catch(() => { });
@@ -396,7 +421,7 @@ function vueJournal(r) {
   if (!total) {
     $app.innerHTML = `<div class="contenu">${entete("Mon journal", boutonReglages())}<div class="cadre"><b>Votre journal est vide</b><p class="petit doux" style="margin:0">Importez l'historique complet envoyé par Spotify (fichier ZIP ou fichiers « Streaming_History_Audio »), et connectez Spotify pour ajouter vos nouvelles écoutes.</p><a class="btn plein" href="#/reglages">Importer mon historique</a></div></div>`; return;
   }
-  $app.innerHTML = `<div class="contenu">${entete("", boutonReglages())}
+  $app.innerHTML = `<div class="contenu">${entete("", boutonReglages())}${P.ongletsJournal("journal")}
     <div class="surtitre">Mon journal · ${virg(total)} écoutes depuis ${new Date(ix.ecoutes[0][0] * 1000).getFullYear()}</div>
     <label class="champ" style="flex:none">Déjà écouté ?<span class="recherche">${svg("loupe", 18)}<input id="q" type="search" value="${esc(S.q)}" placeholder="Artiste, album ou morceau" aria-label="Artiste, album ou morceau" autocomplete="off"></span></label>
     <div id="res"></div></div>`;
@@ -410,6 +435,7 @@ function vueJournal(r) {
     const desc = r0.type === "album" ? `Album <i>${esc(r0.nom)}</i> de ${esc(r0.artiste)}` : r0.type === "artiste" ? `Artiste ${esc(r0.nom)}` : `Morceau <i>${esc(r0.nom)}</i> de ${esc(r0.artiste)}`;
     z.innerHTML = `<div style="margin-top:6px"><h1 style="font-size:34px">${titre}</h1><div class="petit doux">${desc}</div></div>
       <div class="chiffres" style="margin-top:12px"><div><b>${virg(r0.n)}</b><span>écoute${r0.n > 1 ? "s" : ""}</span></div><div><b>${new Date(r0.premier * 1000).getFullYear()}</b><span>la première</span></div><div><b style="font-size:17px">${esc(ilYa(r0.dernier))}</b><span>la dernière</span></div></div>
+      ${r0.type === "artiste" ? `<a class="btn" style="margin-top:12px" href="${P.lienArtiste(r0.nom)}">Voir la page de l'artiste</a>` : r0.type === "album" && !/^x/.test(r0.top[0].id) ? `<a class="btn" style="margin-top:12px" href="#/albumde/${r0.top[0].id}">Voir la page de l'album</a>` : ""}
       ${r0.type !== "morceau" ? `<div class="surtitre" style="margin-top:14px">Morceaux les plus écoutés</div>${r0.top.map((m, i) => `<a class="rang" href="#/f/${encodeURIComponent(m.id)}"><span class="n">${i + 1}</span><span class="x">${esc(m.t)}</span><span class="mini doux">${virg(m.n)} écoute${m.n > 1 ? "s" : ""}</span></a>`).join("")}` : `<a class="btn" style="margin-top:12px" href="#/f/${encodeURIComponent(r0.id)}">Voir la fiche et noter</a>`}
       ${res.length > 1 ? `<div class="surtitre" style="margin-top:14px">Autres réponses</div>${res.slice(1).map((x) => `<div class="rang"><span class="x">${x.type === "artiste" ? esc(x.nom) : `<i>${esc(x.nom)}</i> <span class="doux">· ${esc(x.artiste)}</span>`} <span class="mini pale">(${x.type})</span></span><span class="mini doux">${virg(x.n)}</span></div>`).join("")}` : ""}`;
   };
@@ -422,24 +448,24 @@ async function vueStats() {
   nav("stats");
   const ix = S.ix;
   if (!ix.ecoutes.length) { $app.innerHTML = `<div class="contenu">${entete("Mes statistiques", boutonReglages())}<p class="doux">Les statistiques apparaîtront après l'import de votre historique Spotify.</p><a class="btn plein" href="#/reglages">Importer mon historique</a></div>`; return; }
-  const ans = [...new Set(ix.ecoutes.map(([ts]) => new Date(ts * 1000).getUTCFullYear()))].sort((a, b) => b - a);
+  const ans = [...new Set(ix.ecoutes.map(([ts]) => new Date(ts * 1000).getFullYear()))].sort((a, b) => b - a);
   if (S.an !== "tout" && !ans.includes(+S.an)) S.an = String(ans[0]);
   const st = statistiques(ix, S.an); const rt = retrouvailles(ix, Math.floor(Date.now() / 1000));
   const serie = S.an === "tout" ? st.annees.map(([a, h]) => [String(a).slice(2), h]) : st.mois.map((h, i) => ["JFMAMJJASOND"[i], h]);
   const max = Math.max(...serie.map((x) => x[1]), 0.01);
   $app.innerHTML = `<div class="contenu">${entete("", `<span class="mini doux">Personnel</span>`)}
-    <h1>${S.an === "tout" ? "Depuis le début" : "Mon année " + S.an}</h1>
+    ${P.ongletsStats("stats")}<h1>${S.an === "tout" ? "Depuis le début" : "Mon année " + S.an}</h1>
     <div class="pastilles">${ans.map((a) => `<button class="pastille ${S.an === String(a) ? "on" : ""}" data-an="${a}">${a}</button>`).join("")}<button class="pastille ${S.an === "tout" ? "on" : ""}" data-an="tout">Depuis le début</button></div>
     <div class="carte"><div class="ligne ecart petit"><b>Heures d'écoute par ${S.an === "tout" ? "année" : "mois"}</b><span class="doux">${virg(st.heures)} h · ${virg(st.n)} écoutes</span></div>
       <div class="barres" role="img" aria-label="Heures d'écoute : ${serie.map(([l, h]) => l + " " + virg(h) + " h").join(", ")}">${serie.map(([l, h]) => `<div><i class="${h === max ? "max" : ""}" style="height:${Math.max(2, Math.round(h / max * 78))}px"></i><span>${l}</span></div>`).join("")}</div></div>
-    <div><div class="surtitre">Artistes les plus écoutés</div>${st.artistes.map((a, i) => `<a class="rang" href="#/journal?q=${encodeURIComponent(a.nom)}"><span class="n">${i + 1}</span><span class="x">${esc(a.nom)}</span><span class="mini doux">${virg(a.ms / 3.6e6, a.ms < 3.6e7 ? 1 : 0)} h</span></a>`).join("")}</div>
+    <div><div class="surtitre">Artistes les plus écoutés</div>${st.artistes.map((a, i) => `<a class="rang" href="${P.lienArtiste(a.nom)}"><span class="n">${i + 1}</span><span class="x">${esc(a.nom)}</span><span class="mini doux">${virg(a.ms / 3.6e6, a.ms < 3.6e7 ? 1 : 0)} h</span></a>`).join("")}</div>
     <div><div class="surtitre">Morceaux les plus écoutés</div>${st.morceaux.map((m, i) => `<a class="rang" href="#/f/${encodeURIComponent(m.id)}"><span class="n">${i + 1}</span><span class="x">${esc(m.t)} <span class="doux">· ${esc(m.a)}</span></span><span class="mini doux">${virg(m.n)}</span></a>`).join("")}</div>
     <div class="cadre" id="genres"><div class="ligne ecart"><b>Genres</b><button class="btn" id="vgenres" ${spConnecte() ? "" : "disabled"}>Calculer</button></div><p class="mini pale" style="margin:0">${spConnecte() ? "D'après les genres que Spotify donne aux 10 artistes les plus écoutés." : "Connectez Spotify dans les réglages pour voir les genres."}</p></div>
     <div class="surtitre">Retrouvailles</div>
     <div class="retro">
-      <div style="background:#2b1a12;border:1px solid #5a2e1c"><span class="mini" style="color:var(--or);font-weight:600">Il y a un an, à quelques jours près</span><span class="petit">${rt.ilYaUnAn ? `Vous écoutiez surtout <b>${esc(rt.ilYaUnAn.nom)}</b> (${rt.ilYaUnAn.n} écoute${rt.ilYaUnAn.n > 1 ? "s" : ""})` : "Rien dans le journal à cette date."}</span>${rt.ilYaUnAn ? `<a class="petit" href="#/journal?q=${encodeURIComponent(rt.ilYaUnAn.nom)}">Réécouter</a>` : ""}</div>
-      <div style="background:var(--fond2);border:1px solid var(--trait2)"><span class="mini" style="color:var(--moutarde);font-weight:600">Perdu de vue</span><span class="petit">${rt.perdu ? `<b>${esc(rt.perdu.nom)}</b> : ${virg(rt.perdu.n)} écoutes, plus rien depuis ${esc(dateFr(rt.perdu.dernier))}` : "Aucun artiste très écouté n'a été délaissé."}</span>${rt.perdu ? `<a class="petit" href="#/journal?q=${encodeURIComponent(rt.perdu.nom)}">Y revenir</a>` : ""}</div>
-    </div></div>`;
+      <div style="background:#2b1a12;border:1px solid #5a2e1c"><span class="mini" style="color:var(--or);font-weight:600">Il y a un an, à quelques jours près</span><span class="petit">${rt.ilYaUnAn ? `Vous écoutiez surtout <b>${esc(rt.ilYaUnAn.nom)}</b> (${rt.ilYaUnAn.n} écoute${rt.ilYaUnAn.n > 1 ? "s" : ""})` : "Rien dans le journal à cette date."}</span>${rt.ilYaUnAn ? `<a class="petit" href="${P.lienArtiste(rt.ilYaUnAn.nom)}">Réécouter</a>` : ""}</div>
+      <div style="background:var(--fond2);border:1px solid var(--trait2)"><span class="mini" style="color:var(--moutarde);font-weight:600">Perdu de vue</span><span class="petit">${rt.perdu ? `<b>${esc(rt.perdu.nom)}</b> : ${virg(rt.perdu.n)} écoutes, plus rien depuis ${esc(dateFr(rt.perdu.dernier))}` : "Aucun artiste très écouté n'a été délaissé."}</span>${rt.perdu ? `<a class="petit" href="${P.lienArtiste(rt.perdu.nom)}">Y revenir</a>` : ""}</div>
+    </div><a class="btn" href="#/retrouvailles">Tous mes morceaux perdus de vue</a></div>`;
   $app.querySelectorAll("[data-an]").forEach((b) => b.onclick = () => { S.an = b.dataset.an; S.genres = null; vueStats(); });
   const g = document.getElementById("vgenres");
   if (S.genres?.an === S.an) afficherGenres(S.genres.l);
@@ -467,24 +493,31 @@ function vueCarnet() {
   const filtre = S.carnet;
   const l = [...S.coeurs.values()].filter((c) => filtre === "tous" || c.uid === filtre).sort((a, b) => (b.ajouteLe?.toMillis?.() || Date.now()) - (a.ajouteLe?.toMillis?.() || Date.now()));
   const notes = [...S.notes.entries()].filter(([, n]) => (n.notes || {})[S.user.uid]).sort((a, b) => b[1].notes[S.user.uid] - a[1].notes[S.user.uid]);
-  $app.innerHTML = `<div class="contenu">${entete("Le carnet", boutonReglages())}
+  $app.innerHTML = `<div class="contenu">${entete("Le carnet", boutonReglages())}${P.ongletsCarnet("carnet")}
     <div class="pastilles"><button class="pastille ${filtre === "tous" ? "on" : ""}" data-c="tous">Nous deux</button>${S.membres.map((m) => `<button class="pastille ${filtre === m.uid ? "on" : ""}" data-c="${m.uid}">${esc(m.nom)}</button>`).join("")}</div>
     <div class="surtitre">Coups de cœur FIP · ${l.length}</div>
     <div>${l.map((c) => `<div class="morceau">${pochette(c.image, c.cle, "#/f/" + encodeURIComponent(c.cle))}<div class="txt"><span class="t">${esc(c.titre)}</span><span class="a">${esc(c.artiste)}</span><span class="mini pale">${esc(nomDe(c.uid))}${c.diffuseLe ? " · " + esc(dateFr(c.diffuseLe)) : ""} · ${esc(nomStation(c.antenne || "FIP"))}</span></div></div>`).join("") || `<p class="doux">Aucun coup de cœur pour l'instant : touchez le cœur d'un morceau dans l'onglet FIP.</p>`}</div>
-    ${notes.length ? `<div class="surtitre">Mes notes</div><div>${notes.slice(0, 50).map(([id, n]) => `<a class="rang" href="#/f/${encodeURIComponent(n.spotifyId || id.replace(/^k_/, ""))}"><span class="x">${esc(n.titre)} <span class="doux">· ${esc(n.artiste)}</span></span><span class="mini" style="color:var(--or)">${n.notes[S.user.uid]}/10</span></a>`).join("")}</div>` : ""}</div>`;
+    ${notes.length ? `<div class="surtitre">Mes notes</div><div>${notes.slice(0, 50).map(([id, n]) => `<a class="rang" href="#/${n.type === "album" ? "album" : "f"}/${encodeURIComponent(n.spotifyId || id.replace(/^k_/, ""))}"><span class="x">${n.type === "album" ? `<i>${esc(n.titre)}</i> <span class="mini pale">(album)</span>` : esc(n.titre)} <span class="doux">· ${esc(n.artiste)}</span></span><span class="mini" style="color:var(--or)">${n.notes[S.user.uid]}/10</span></a>`).join("")}</div>` : ""}</div>`;
   $app.querySelectorAll("[data-c]").forEach((b) => b.onclick = () => { S.carnet = b.dataset.c; vueCarnet(); });
 }
 
 // ================= RÉGLAGES =================
+const bascule = (id, titre, texte, on) => `<label class="bascule"><span><b class="petit" style="display:block">${titre}</b><span class="petit doux">${texte}</span></span><input type="checkbox" id="${id}" ${on ? "checked" : ""}></label>`;
+function autoSync() {
+  const d = S.sync || {}; const l = d.synchros || [];
+  return `${bascule("bauto", "Synchronisation automatique", "Vos écoutes rejoignent le journal toutes les 2 heures environ, même appli fermée.", d.auto !== false)}
+    ${l.length ? `<div class="petit">${l.slice(0, 4).map((x) => `<div class="ligne ecart"><span>${esc(new Date(x.t).toLocaleString("fr-FR", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }))}</span><span class="doux">${x.n ? `+ ${x.n} écoute${x.n > 1 ? "s" : ""}` : "rien de nouveau"}</span></div>`).join("")}</div>` : `<p class="mini pale" style="margin:0">Pas encore de passage automatique. En attendant, ouvrez Face B au moins une fois par jour : Spotify ne garde que les 50 dernières écoutes.</p>`}`;
+}
 async function vueReglages() {
   nav("");
   const admin = (S.user.email || "").toLowerCase() === ADMIN_EMAIL;
   const sync = lsGet("fb-sp-apres");
   $app.innerHTML = `<div class="contenu">${entete("Réglages", `<a class="btn" href="#/" style="padding:0 12px">${svg("retour", 18)}</a>`)}
-    <div class="carte"><b>Spotify</b>${spConnecte() ? `<p class="petit doux" style="margin:0">Connecté. Vos nouvelles écoutes s'ajoutent au journal à chaque ouverture de l'appli${sync ? ` (dernière : ${esc(new Date(sync).toLocaleString("fr-FR"))})` : ""}. Spotify n'en garde que 50 : ouvrez Face B au moins une fois par jour.</p><div class="ligne" style="flex-wrap:wrap"><button class="btn" id="spsync">Ajouter mes dernières écoutes</button><button class="btn" id="spdec">Déconnecter Spotify</button></div>` : `<p class="petit doux" style="margin:0">Pour ajouter les morceaux de FIP à votre playlist et suivre vos écoutes.</p><button class="btn plein" id="spcon">Connecter mon compte Spotify</button>`}</div>
+    <div class="carte"><b>Spotify</b>${S.sync?.erreur && !spConnecte() ? `<div class="erreur">Spotify demande de vous reconnecter pour reprendre la synchronisation.</div>` : ""}${spConnecte() ? `<p class="petit doux" style="margin:0">Connecté. Vos nouvelles écoutes s'ajoutent au journal à chaque ouverture de l'appli${sync ? ` (dernière : ${esc(new Date(sync).toLocaleString("fr-FR"))})` : ""}. </p>${autoSync()}<div class="ligne" style="flex-wrap:wrap"><button class="btn" id="spsync">Ajouter mes dernières écoutes</button><button class="btn" id="spdec">Déconnecter Spotify</button></div>` : `<p class="petit doux" style="margin:0">Pour ajouter les morceaux de FIP à votre playlist et suivre vos écoutes.</p><button class="btn plein" id="spcon">Connecter mon compte Spotify</button>`}</div>
     <div class="carte"><b>Importer mon historique Spotify</b><p class="petit doux" style="margin:0">Le fichier ZIP de l'« historique de streaming étendu », ou les fichiers « Streaming_History_Audio_….json » qu'il contient. Vous pouvez réimporter sans créer de doublons.</p>
       <label class="btn plein" style="cursor:pointer">Choisir le fichier<input id="fic" type="file" accept=".zip,.json,application/json,application/zip" multiple hidden></label><div id="imp" class="petit"></div>
       <p class="mini pale" style="margin:0">Journal : ${virg(S.ix.ecoutes.length)} écoutes enregistrées${S.ix.ecoutes.length ? `, du ${esc(dateFr(S.ix.ecoutes[0][0]))} au ${esc(dateFr(S.ix.ecoutes.at(-1)[0]))}` : ""}. Il reste personnel : seuls vous et vos statistiques le voyez.</p></div>
+    <div class="carte"><b>Partage</b>${bascule("bgouts", "Goûts croisés", "Partage vos 50 artistes les plus écoutés des 12 derniers mois et leurs heures.", S.partage)}${bascule("bdeux", "Aimés à deux", "Ajoute les coups de cœur communs à votre playlist Spotify.", S.sync?.deuxActif !== false)}</div>
     <div class="carte"><b>Clé Radio France</b><p class="petit doux" style="margin:0">Partagée par la famille. Elle permet 1 000 requêtes par jour.</p>
       <div class="ligne"><input class="saisie" id="rf" type="password" autocomplete="off" placeholder="${S.reglages.rf ? "Clé enregistrée — collez-en une autre pour la changer" : "Collez la clé ici"}" aria-label="Clé Radio France"><button class="btn" id="okrf">Enregistrer</button></div>
       ${S.reglages.rf ? `<button class="btn" id="testrf">Tester la clé et la profondeur de la liste</button>` : ""}<div id="resrf" class="petit"></div></div>
@@ -495,8 +528,12 @@ async function vueReglages() {
     <p class="mini pale">Données des morceaux : Radio France (API ouverte) et Spotify.</p></div>`;
   const $ = (id) => document.getElementById(id);
   $("dec").onclick = () => signOut(auth);
+  const regler = (id, fn) => { const c = $(id); if (c) c.onchange = async () => { try { await fn(c.checked); toast("Réglage enregistré."); } catch { c.checked = !c.checked; toast("Réglage non enregistré."); } }; };
+  regler("bauto", async (v) => { await setDoc(spRef(), { auto: v }, { merge: true }); S.sync = { ...S.sync, auto: v }; });
+  regler("bdeux", async (v) => { await setDoc(spRef(), { deuxActif: v }, { merge: true }); S.sync = { ...S.sync, deuxActif: v }; if (v) P.majDeux(); });
+  regler("bgouts", async (v) => { if (v) await P.partagerGouts(); else await deleteDoc(P.refGouts(S.user.uid)); S.partage = v; });
   if ($("spcon")) $("spcon").onclick = () => spConnecter();
-  if ($("spdec")) $("spdec").onclick = async () => { localStorage.removeItem("fb-sp"); try { await setDoc(doc(db, "fb_users", S.user.uid, "prive", "spotify"), { refresh: null }, { merge: true }); } catch { } vueReglages(); };
+  if ($("spdec")) $("spdec").onclick = async () => { localStorage.removeItem("fb-sp"); try { await setDoc(spRef(), { refresh: null, access: null, exp: 0 }, { merge: true }); } catch { } vueReglages(); };
   if ($("spsync")) $("spsync").onclick = async (e) => { e.target.disabled = true; try { const n = await synchroRecentes(); toast(n ? `${n} écoute${n > 1 ? "s" : ""} ajoutée${n > 1 ? "s" : ""}.` : "Rien de nouveau."); } catch (er) { toast(er.message); } vueReglages(); };
   $("okrf").onclick = async () => { const v = $("rf").value.trim(); if (!v) return; await setDoc(doc(db, "fb_config", "reglages"), { rf: v }, { merge: true }); S.reglages.rf = v; localStorage.removeItem("fb-stations"); toast("Clé enregistrée."); vueReglages(); };
   if ($("testrf")) $("testrf").onclick = async (e) => {

@@ -33,6 +33,19 @@ service cloud.firestore {
     match /fb_notes/{id} {
       allow read, write: if membre();
     }
+    // morceaux envoyés à l'autre : visibles de l'expéditeur et du destinataire seulement
+    match /fb_envois/{id} {
+      allow read: if membre() && (resource.data.de == request.auth.uid || resource.data.a == request.auth.uid);
+      allow create: if membre() && request.resource.data.de == request.auth.uid;
+      allow update: if membre() && resource.data.a == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['vuLe', 'ouvertLe']);
+      allow delete: if membre() && resource.data.de == request.auth.uid;
+    }
+    // goûts croisés : chacun publie (ou retire) lui-même sa liste d'artistes
+    match /fb_gouts/{uid} {
+      allow read: if membre();
+      allow write: if membre() && request.auth.uid == uid;
+    }
     match /fb_users/{uid}/{chemin=**} {
       allow read, write: if connecte() && request.auth.uid == uid && membre();
     }

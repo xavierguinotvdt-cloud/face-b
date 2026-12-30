@@ -1,6 +1,6 @@
 // Service worker de Face B : garde une copie de l'appli pour l'ouvrir même avec un réseau faible.
-const CACHE = "face-b-v2";
-const FICHIERS = ["./", "index.html", "styles.css", "app.js", "config.js", "historique.js", "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png"];
+const CACHE = "face-b-v3";
+const FICHIERS = ["./", "index.html", "styles.css", "app.js", "config.js", "historique.js", "pages.js", "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png"];
 self.addEventListener("install", (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FICHIERS)).then(() => self.skipWaiting())); });
 self.addEventListener("activate", (e) => { e.waitUntil(caches.keys().then((k) => Promise.all(k.filter((n) => n.startsWith("face-b") && n !== CACHE).map((n) => caches.delete(n)))).then(() => self.clients.claim())); });
 self.addEventListener("fetch", (e) => {
@@ -8,4 +8,4 @@ self.addEventListener("fetch", (e) => {
   if (e.request.method !== "GET" || u.origin !== location.origin) return;
   e.respondWith(fetch(u.href, { cache: "no-cache", credentials: "same-origin" }).then((r) => { const c = r.clone(); caches.open(CACHE).then((x) => x.put(e.request, c)); return r; }).catch(() => caches.match(e.request)));
 });
-// v2
+// v3

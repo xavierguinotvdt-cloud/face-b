@@ -115,12 +115,12 @@ export function resumeMorceau(ix, id) {
 
 // statistiques d'une année (an = "tout" pour toute la période)
 export function statistiques(ix, an) {
-  const sel = an === "tout" ? ix.ecoutes : ix.ecoutes.filter(([ts]) => new Date(ts * 1000).getUTCFullYear() === +an);
+  const sel = an === "tout" ? ix.ecoutes : ix.ecoutes.filter(([ts]) => new Date(ts * 1000).getFullYear() === +an);
   const parMoisMs = new Array(12).fill(0); const parAnMs = new Map();
   const art = new Map(); const mor = new Map(); let total = 0;
   for (const [ts, id, ms] of sel) {
     const d = new Date(ts * 1000); total += ms;
-    parMoisMs[d.getUTCMonth()] += ms; parAnMs.set(d.getUTCFullYear(), (parAnMs.get(d.getUTCFullYear()) || 0) + ms);
+    parMoisMs[d.getMonth()] += ms; parAnMs.set(d.getFullYear(), (parAnMs.get(d.getFullYear()) || 0) + ms);
     const m = ix.morceaux.get(id); if (!m) continue;
     const a = art.get(m.a) || { nom: m.a, ms: 0, n: 0 }; a.ms += ms; a.n++; art.set(m.a, a);
     const o = mor.get(id) || { ...m, n: 0 }; o.n++; mor.set(id, o);
@@ -148,4 +148,48 @@ export function retrouvailles(ix, maintenantSec) {
   for (const [ts, id] of ix.ecoutes) { const m = ix.morceaux.get(id); if (!m) continue; const a = art.get(m.a) || { nom: m.a, n: 0, dernier: 0, id }; a.n++; if (ts > a.dernier) { a.dernier = ts; a.id = id; } art.set(m.a, a); }
   const perdus = [...art.values()].filter((a) => a.n >= 30 && maintenantSec - a.dernier > an).sort((a, b) => b.n - a.n);
   return { ilYaUnAn, perdu: perdus[0] || null };
+}
+
+// ---------- format de stockage (partagé entre l'appli et la synchronisation automatique) ----------
+// Firestore n'accepte pas les tableaux de tableaux : chaque mois est stocké en deux textes compacts.
+const SEP = "\u001f";
+export const encoder = (o) => ({ p: o.p.map((x) => x.join(",")).join(";"), d: Object.entries(o.d).map(([id, v]) => [id, ...v].map((s) => String(s).replace(/[\u001e\u001f]/g, " ")).join(SEP)).join("\u001e") });
+export const decoder = (data) => ({
+  p: (data.p || "").split(";").filter(Boolean).map((s) => { const [ts, id, ms, src] = s.split(","); return src ? [+ts, id, +ms, src] : [+ts, id, +ms]; }),
+  d: Object.fromEntries((data.d || "").split("\u001e").filter(Boolean).map((s) => { const [id, t, a, al] = s.split(SEP); return [id, [t, a, al]]; }))
+});
+export const lireRecentes = (items) => (items || []).filter((x) => x.track?.id).map((x) => ({ ts: Math.floor(Date.parse(x.played_at) / 1000), id: x.track.id, ms: x.track.duration_ms || 0, t: x.track.name, a: (x.track.artists || []).map((a) => a.name)[0] || "", al: x.track.album?.name || "" }));
+
+// ---------- pages artiste, bilan, habitudes, retrouvailles ----------
+// nom d'album sans les mentions de réédition
+export const base = (s) => { const n = String(s || "").replace(/\s*[([][^)\]]*(remaster|deluxe|edition|édition|expanded|anniversary|bonus|mono|stereo)[^)\]]*[)\]]/gi, "").replace(/\s+-\s+[^-]*(remaster|deluxe|edition|édition|expanded|anniversary|bonus)[^-]*$/i, ""); return norm(n) || n.trim(); };
+export const ecoutesArtiste = (ix, nom) => { const n = norm(nom) || nom; return ix.ecoutes.filter(([, id]) => { const a = ix.morceaux.get(id)?.a || ""; return (norm(a) || a) === n; }); };
+export function topArtistes(ix, depuis, max) {
+  const m = new Map(); for (const [ts, id, ms] of ix.ecoutes) { if (ts < depuis) continue; const a = ix.morceaux.get(id)?.a; if (!a) continue; const x = m.get(a) || { nom: a, ms: 0 }; x.ms += ms; m.set(a, x); }
+  return [...m.values()].sort((a, b) => b.ms - a.ms).slice(0, max);
+}
+export function jourDe(ix, y, m, j) { const a = new Date(y, m - 1, j).getTime() / 1000, b = new Date(y, m - 1, j + 1).getTime() / 1000; return ix.ecoutes.filter(([ts]) => ts >= a && ts < b); }
+export function bilan(ix, an) {
+  const vus = new Set(), mor = new Map(), alb = new Map(); let decouverts = 0; const premiere = ix.ecoutes.length > 0 && new Date(ix.ecoutes[0][0] * 1000).getFullYear() === an;
+  for (const [ts, id] of ix.ecoutes) {
+    const y = new Date(ts * 1000).getFullYear(); if (y > an) break; const m = ix.morceaux.get(id); if (!m) continue; const a = norm(m.a) || m.a;
+    if (!vus.has(a)) { vus.add(a); if (y === an) decouverts++; }
+    if (y !== an) continue;
+    const k = a + "|" + (norm(m.t) || m.t); const x = mor.get(k) || { ...m, n: 0 }; x.n++; mor.set(k, x);
+    if (m.al) { const l = a + "|" + base(m.al); const z = alb.get(l) || { ...m, n: 0 }; z.n++; alb.set(l, z); }
+  }
+  const top = (m) => [...m.values()].sort((a, b) => b.n - a.n)[0] || null;
+  return { decouverts, premiere, differents: mor.size, morceau: top(mor), album: top(alb) };
+}
+export function habitudes(ix, an) {
+  const grille = Array.from({ length: 7 }, () => new Array(8).fill(0)), mo = [0, 0, 0, 0], sa = [0, 0, 0, 0]; let tot = 0;
+  for (const [ts, , ms] of ix.ecoutes) { const d = new Date(ts * 1000); if (an !== "tout" && d.getFullYear() !== +an) continue; const h = d.getHours(); grille[(d.getDay() + 6) % 7][Math.floor(h / 3)] += ms; mo[h < 6 ? 3 : h < 12 ? 0 : h < 18 ? 1 : 2] += ms; sa[Math.floor(((d.getMonth() + 1) % 12) / 3)] += ms; tot += ms; }
+  // pourcentages arrondis dont la somme fait toujours 100
+  const brut = mo.map((v) => (tot ? v / tot * 100 : 0)); const moments = brut.map(Math.floor); const reste = tot ? 100 - moments.reduce((a, b) => a + b, 0) : 0;
+  brut.map((v, i) => [v - Math.floor(v), i]).sort((a, b) => b[0] - a[0]).slice(0, reste).forEach(([, i]) => moments[i]++);
+  return { grille, moments, saisons: sa.map((v) => v / 3.6e6) };
+}
+export function delaisses(ix, maintenant, ans, nb) {
+  const m = new Map(); for (const [ts, id] of ix.ecoutes) { const x = ix.morceaux.get(id); if (!x) continue; const k = (norm(x.a) || x.a) + "|" + (norm(x.t) || x.t); const o = m.get(k) || { ...x, n: 0, dernier: 0 }; o.n++; o.dernier = ts; if (!/^x/.test(id)) { o.id = id; o.al = x.al; } m.set(k, o); }
+  return [...m.values()].filter((x) => x.n >= 5 && maintenant - x.dernier > ans * 365 * 86400).sort((a, b) => b.n - a.n).slice(0, nb);
 }
