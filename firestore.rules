@@ -1,0 +1,38 @@
+rules_version = '2';
+// Règles de Face B : seuls les membres de la famille lisent et écrivent ; l'historique d'écoute reste personnel.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function connecte() { return request.auth != null; }
+    function admin() { return connecte() && request.auth.token.email == 'guinot.xavier89@gmail.com'; }
+    function membre() { return connecte() && exists(/databases/$(database)/documents/fb_membres/$(request.auth.uid)); }
+    function invite() {
+      return connecte() && request.auth.token.email != null
+        && exists(/databases/$(database)/documents/fb_config/invites)
+        && request.auth.token.email.lower() in get(/databases/$(database)/documents/fb_config/invites).data.liste;
+    }
+    match /fb_membres/{uid} {
+      allow read: if membre() || (connecte() && request.auth.uid == uid);
+      allow create: if connecte() && request.auth.uid == uid && (admin() || invite());
+      allow update: if connecte() && request.auth.uid == uid;
+      allow delete: if admin();
+    }
+    match /fb_config/invites {
+      allow read: if connecte();
+      allow write: if admin();
+    }
+    match /fb_config/reglages {
+      allow read, write: if membre();
+    }
+    match /fb_coeurs/{id} {
+      allow read: if membre();
+      allow create: if membre() && request.resource.data.uid == request.auth.uid;
+      allow update, delete: if membre() && resource.data.uid == request.auth.uid;
+    }
+    match /fb_notes/{id} {
+      allow read, write: if membre();
+    }
+    match /fb_users/{uid}/{chemin=**} {
+      allow read, write: if connecte() && request.auth.uid == uid && membre();
+    }
+  }
+}
