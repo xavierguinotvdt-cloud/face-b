@@ -8,10 +8,11 @@ const idDe = (uri) => (String(uri || "").match(/^spotify:track:([A-Za-z0-9]{22})
 
 // Fichiers « Streaming_History_Audio_*.json » de l'historique étendu (ou « StreamingHistory_music_*.json » de l'export simple)
 export function lireExport(textes) {
-  const sortie = []; let ignores = 0;
+  const sortie = []; let ignores = 0; const plages = [];
   for (const t of textes) {
     let a; try { a = JSON.parse(t); } catch { continue; }
     if (!Array.isArray(a)) continue;
+    const debut = sortie.length;
     for (const e of a) {
       if (e.spotify_track_uri !== undefined || e.master_metadata_track_name !== undefined) {
         const id = idDe(e.spotify_track_uri);
@@ -25,19 +26,45 @@ export function lireExport(textes) {
         sortie.push({ ts, id: "x" + norm(e.artistName + " " + e.trackName).replace(/ /g, "_").slice(0, 60), ms: e.msPlayed, t: e.trackName, a: e.artistName || "", al: "" });
       }
     }
+    // période couverte par ce fichier : l'export y fait foi (voir retirerRemplacees)
+    const lues = sortie.slice(debut); if (!lues.length) continue;
+    let min = lues[0], max = lues[0]; for (const e of lues) { e.src = "e"; if (e.ts < min.ts) min = e; if (e.ts > max.ts) max = e; }
+    plages.push({ min: min.ts, max: max.ts, dernier: max.id, complet: !/^x/.test(max.id) });
   }
-  return { ecoutes: sortie, ignores };
+  return { ecoutes: sortie, ignores, plages };
 }
 
-// regroupe des écoutes par mois : { "2024-03": { p: [[ts, id, ms]...], d: { id: [titre, artiste, album] } } }
+// regroupe des écoutes par mois : { "2024-03": { p: [[ts, id, ms, "e" si l'écoute vient d'un export]...], d: { id: [titre, artiste, album] } } }
 export function parMois(ecoutes) {
   const m = new Map();
   for (const e of ecoutes) {
     const k = moisDe(e.ts);
     if (!m.has(k)) m.set(k, { p: [], d: {} });
-    const o = m.get(k); o.p.push([e.ts, e.id, e.ms]); if (!o.d[e.id]) o.d[e.id] = [e.t, e.a, e.al];
+    const o = m.get(k); o.p.push(e.src ? [e.ts, e.id, e.ms, e.src] : [e.ts, e.id, e.ms]); if (!o.d[e.id]) o.d[e.id] = [e.t, e.a, e.al];
   }
   return m;
+}
+
+// Spotify n'horodate pas de la même façon ses « dernières écoutes » et ses exports : on ne peut pas les rapprocher à la seconde.
+// Règle : sur la période couverte par un export, l'export remplace les écoutes ajoutées au fil de l'eau.
+// Un export complet remplace aussi l'export simple (identifiants « x… »).
+export const MARGE = 600;
+export function retirerRemplacees(o, plages) {
+  const p = o.p.filter(([ts, id, , src]) => !plages.some((g) => {
+    if (src === "e" && !(g.complet && /^x/.test(id))) return false;
+    return (ts >= g.min && ts <= g.max) || (id === g.dernier && ts > g.max && ts - g.max <= MARGE);
+  }));
+  const ids = new Set(p.map((x) => x[1]));
+  return { p, d: Object.fromEntries(Object.entries(o.d).filter(([id]) => ids.has(id))), retires: o.p.length - p.length };
+}
+// écoutes à ajouter réellement : on écarte celles que les exports déjà importés couvrent
+export function filtrerNouvelles(ecoutes, journal) {
+  let fin = null, min = Infinity, max = -Infinity;
+  for (const x of journal) if (x[3] === "e") { if (!fin || x[0] > fin[0]) fin = x; if (!/^x/.test(x[1])) { if (x[0] < min) min = x[0]; if (x[0] > max) max = x[0]; } }
+  return ecoutes.filter((e) => {
+    if (e.src === "e") return !(/^x/.test(e.id) && e.ts >= min && e.ts <= max);
+    return !fin || (e.ts > fin[0] && !(e.id === fin[1] && e.ts - fin[0] <= MARGE));
+  });
 }
 
 // ajoute des écoutes à un mois déjà enregistré sans créer de doublon (même seconde, même morceau)

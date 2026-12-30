@@ -1,12 +1,12 @@
 // Face B — FIP, Spotify et notre journal d'écoute.
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail, signOut } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail, sendEmailVerification, signOut } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import { getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc, getDoc, getDocs, getDocsFromCache, setDoc, deleteDoc, onSnapshot, writeBatch, serverTimestamp, query, where, Timestamp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { FIREBASE_CONFIG, ADMIN_EMAIL, SPOTIFY_CLIENT_ID, REDIRECT_URI } from "./config.js";
-import { lireExport, parMois, fusionner, indexer, chercher, resumeMorceau, statistiques, retrouvailles, norm, moisDe } from "./historique.js";
+import { lireExport, parMois, fusionner, indexer, chercher, resumeMorceau, statistiques, retrouvailles, retirerRemplacees, filtrerNouvelles, norm, moisDe } from "./historique.js";
 
 const fb = initializeApp(FIREBASE_CONFIG);
-const auth = getAuth(fb);
+const auth = getAuth(fb); auth.languageCode = "fr";
 const db = (() => { try { return initializeFirestore(fb, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) }); } catch { return getFirestore(fb); } })();
 
 // ---------- état ----------
@@ -157,7 +157,7 @@ async function grille(station, debut, fin) {
 const SEP = "\u001f";
 const encoder = (o) => ({ p: o.p.map((x) => x.join(",")).join(";"), d: Object.entries(o.d).map(([id, v]) => [id, ...v].map((s) => String(s).replace(/[\u001e\u001f]/g, " ")).join(SEP)).join("\u001e") });
 const decoder = (data) => ({
-  p: (data.p || "").split(";").filter(Boolean).map((s) => { const [ts, id, ms] = s.split(","); return [+ts, id, +ms]; }),
+  p: (data.p || "").split(";").filter(Boolean).map((s) => { const [ts, id, ms, src] = s.split(","); return src ? [+ts, id, +ms, src] : [+ts, id, +ms]; }),
   d: Object.fromEntries((data.d || "").split("\u001e").filter(Boolean).map((s) => { const [id, t, a, al] = s.split(SEP); return [id, [t, a, al]]; }))
 });
 const plusRecent = (docs) => { let m = 0; for (const d of docs) { const t = d.data().majLe?.toMillis?.() || 0; if (t > m) m = t; } return m; };
@@ -172,20 +172,23 @@ async function chargerHistorique() {
   S.mois = new Map(docs.map((d) => [d.id, decoder(d.data())]));
   S.ix = indexer([...S.mois.values()]);
 }
-async function enregistrerEcoutes(ecoutes, progres) {
-  const groupes = parMois(ecoutes); let ajouts = 0; const cles = [...groupes.keys()].sort();
+async function enregistrerEcoutes(toutes, progres, plages = []) {
+  const groupes = parMois(filtrerNouvelles(toutes, S.ix.ecoutes)); let ajouts = 0, remplacees = 0;
+  const nettoyes = new Map();
+  if (plages.length) for (const [k, o] of S.mois) { const r = retirerRemplacees(o, plages); if (r.retires) { nettoyes.set(k, r); remplacees += r.retires; } }
+  const cles = [...new Set([...groupes.keys(), ...nettoyes.keys()])].sort();
   for (let i = 0; i < cles.length; i += 8) {
     const lot = writeBatch(db);
     for (const k of cles.slice(i, i + 8)) {
-      const f = fusionner(S.mois.get(k), groupes.get(k)); ajouts += f.ajouts;
-      if (!f.ajouts) continue;
+      const f = fusionner(nettoyes.get(k) || S.mois.get(k), groupes.get(k) || { p: [], d: {} }); ajouts += f.ajouts;
+      if (!f.ajouts && !nettoyes.has(k)) continue;
       S.mois.set(k, { p: f.p, d: f.d });
       lot.set(doc(db, "fb_users", S.user.uid, "mois", k), { ...encoder(f), n: f.p.length, majLe: serverTimestamp() });
     }
     await lot.commit(); progres?.(Math.min(i + 8, cles.length), cles.length);
   }
   S.ix = indexer([...S.mois.values()]);
-  return ajouts;
+  return { ajouts, remplacees };
 }
 // dernières écoutes (Spotify n'en donne que 50 : à ouvrir au moins une fois par jour, ou voir la synchro automatique)
 async function synchroRecentes() {
@@ -194,7 +197,7 @@ async function synchroRecentes() {
   const r = await sp(`/me/player/recently-played?limit=50${apres ? "&after=" + apres : ""}`);
   const items = r?.items || []; if (!items.length) return 0;
   const ecoutes = items.filter((x) => x.track?.id).map((x) => ({ ts: Math.floor(Date.parse(x.played_at) / 1000), id: x.track.id, ms: x.track.duration_ms || 0, t: x.track.name, a: (x.track.artists || []).map((a) => a.name)[0] || "", al: x.track.album?.name || "" }));
-  const n = await enregistrerEcoutes(ecoutes);
+  const { ajouts: n } = await enregistrerEcoutes(ecoutes);
   lsSet("fb-sp-apres", Math.max(...items.map((x) => Date.parse(x.played_at))));
   return n;
 }
@@ -223,10 +226,26 @@ function vueConnexion(mode = "connexion") {
   document.getElementById("oubli").onclick = async () => { const em = f.e.value.trim(); if (!em) return toast("Saisissez d'abord votre adresse e-mail."); try { await sendPasswordResetEmail(auth, em); toast("E-mail de réinitialisation envoyé."); } catch { toast("Envoi impossible pour cette adresse."); } };
 }
 
-onAuthStateChanged(auth, async (u) => {
+// l'adresse doit être confirmée par un lien reçu par e-mail avant tout accès (exigé aussi par les règles Firestore)
+async function vueConfirmation(u) {
+  $nav.hidden = true;
+  $app.innerHTML = `<div class="contenu" style="padding-top:40px;max-width:420px"><div class="marque">${disque(36)}<span>Face B</span></div>
+    <div class="cadre"><b>Confirmez votre adresse e-mail</b><p class="petit doux" style="margin:0">Ouvrez le lien envoyé à ${esc(u.email)} (regardez aussi dans les indésirables), puis revenez ici.</p></div>
+    <button class="btn plein" id="ok">J'ai confirmé mon adresse</button><button class="btn" id="renvoi">Renvoyer le lien</button><button class="btn" id="dec">Se déconnecter</button></div>`;
+  const envoyer = async () => { try { await sendEmailVerification(u); sessionStorage.setItem("fb-lien", u.uid); toast("Lien envoyé à " + u.email + "."); } catch (e) { toast(e.code === "auth/too-many-requests" ? "Trop de demandes : réessayez dans quelques minutes." : "Envoi du lien impossible.", 5000); } };
+  document.getElementById("ok").onclick = async () => { try { await u.reload(); } catch { return toast("Vérification impossible (pas de réseau ?)."); } if (u.emailVerified) { await u.getIdToken(true); entrer(u); } else toast("Adresse pas encore confirmée : ouvrez d'abord le lien reçu par e-mail.", 5000); };
+  document.getElementById("renvoi").onclick = envoyer;
+  document.getElementById("dec").onclick = () => signOut(auth);
+  if (sessionStorage.getItem("fb-lien") !== u.uid) await envoyer();
+}
+
+onAuthStateChanged(auth, entrer);
+async function entrer(u) {
   S.unsub.forEach((f) => f()); S.unsub = []; S.user = u; S.moi = null;
   if (!u) { vueConnexion(); return; }
   try {
+    if (!u.emailVerified) { await u.reload().catch(() => { }); if (u.emailVerified) await u.getIdToken(true); }
+    if (!u.emailVerified) { await vueConfirmation(u); return; }
     const email = (u.email || "").toLowerCase();
     let m = await getDoc(doc(db, "fb_membres", u.uid));
     if (!m.exists()) {
@@ -246,7 +265,7 @@ onAuthStateChanged(auth, async (u) => {
     console.error(e);
     $app.innerHTML = `<div class="contenu" style="padding-top:40px"><div class="erreur">Impossible de charger vos données (${esc(e.code || e.message)}).</div><button class="btn" onclick="location.reload()">Réessayer</button></div>`;
   }
-});
+}
 
 async function demarrer() {
   const [mem, reg] = await Promise.all([getDocs(collection(db, "fb_membres")), getDoc(doc(db, "fb_config", "reglages"))]);
@@ -301,6 +320,7 @@ async function vueFip() {
   try {
     const l = await grille(F.station, debut, fin);
     if (!z.isConnected) return;
+    S.liste = l; lsSet("fb-liste", l);
     if (!l.length) { z.innerHTML = `<p class="doux">Aucun morceau trouvé sur ce créneau${fin < maintenant - 6 * 86400 ? " : Radio France ne remonte peut-être pas aussi loin" : ""}.</p>`; return; }
     z.innerHTML = l.map((m, i) => {
       const cle = cleMorceau(m.titre, m.artiste); const c = monCoeur(cle); const aussi = coeursDe(cle).filter((x) => x.uid !== S.user.uid).map((x) => nomDe(x.uid));
@@ -333,9 +353,13 @@ async function vueFiche(r) {
   const c = [...S.coeurs.values()].filter((x) => x.cle === cle || x.spotifyId === cle);
   if (c.length) { const x = c[0]; info = { titre: x.titre, artiste: x.artiste, album: x.album, annee: x.annee, spotifyId: x.spotifyId, image: x.image }; }
   else if (S.ix.morceaux.has(cle)) { const m = S.ix.morceaux.get(cle); info = { titre: m.t, artiste: m.a, album: m.al, spotifyId: /^x/.test(cle) ? null : cle }; }
+  // morceau de la liste FIP que personne n'a encore aimé, ou morceau seulement noté
+  if (!info) { const x = (S.liste || lsGet("fb-liste") || []).find((m) => cleMorceau(m.titre, m.artiste) === cle); if (x) info = { titre: x.titre, artiste: x.artiste, album: x.album, annee: x.annee, spotifyId: null }; }
+  if (!info) { const x = S.notes.get(cle) || S.notes.get("k_" + cle); if (x) info = { titre: x.titre, artiste: x.artiste, album: x.album, spotifyId: x.spotifyId || null }; }
   if (!info) { $app.innerHTML = `<div class="contenu"><a class="btn" href="#/">${svg("retour", 18)}Retour</a><p class="doux">Morceau introuvable.</p></div>`; return; }
-  const noteId = info.spotifyId || "k_" + cleMorceau(info.titre, info.artiste);
-  const nd = S.notes.get(noteId) || {}; const notes = nd.notes || {}; const ma = notes[S.user.uid] || 0;
+  const noteCle = "k_" + cleMorceau(info.titre, info.artiste); const noteId = info.spotifyId || noteCle;
+  // une note posée avant le coup de cœur (sans identifiant Spotify) suit le morceau
+  const notes = { ...(S.notes.get(noteCle)?.notes || {}), ...(S.notes.get(noteId)?.notes || {}) }; const ma = notes[S.user.uid] || 0;
   // écoutes dans mon journal : par identifiant Spotify, sinon par titre et artiste
   let ids = info.spotifyId && S.ix.morceaux.has(info.spotifyId) ? [info.spotifyId] : [];
   if (!ids.length) { const k = cleMorceau(info.titre, info.artiste); ids = [...S.ix.morceaux.values()].filter((m) => cleMorceau(m.t, m.a) === k).map((m) => m.id); }
@@ -357,7 +381,7 @@ async function vueFiche(r) {
     ${c.some((x) => x.uid === S.user.uid) ? `<button class="btn" id="retirer">Retirer de mes coups de cœur</button>` : ""}</div>`;
   $app.querySelectorAll("[data-n]").forEach((b) => b.onclick = async () => {
     const v = +b.dataset.n; const nv = v === ma ? 0 : v;
-    try { await setDoc(doc(db, "fb_notes", noteId), { titre: info.titre, artiste: info.artiste, album: info.album || "", spotifyId: info.spotifyId || null, notes: { ...notes, [S.user.uid]: nv }, majLe: serverTimestamp() }, { merge: true }); } catch { toast("Note non enregistrée."); }
+    try { await setDoc(doc(db, "fb_notes", noteId), { titre: info.titre, artiste: info.artiste, album: info.album || "", spotifyId: info.spotifyId || null, notes: { ...notes, [S.user.uid]: nv }, majLe: serverTimestamp() }, { merge: true }); if (noteId !== noteCle && S.notes.has(noteCle)) await deleteDoc(doc(db, "fb_notes", noteCle)); } catch { toast("Note non enregistrée."); }
   });
   const rt = document.getElementById("retirer"); if (rt) rt.onclick = async () => { await deleteDoc(doc(db, "fb_coeurs", S.user.uid + "_" + c.find((x) => x.uid === S.user.uid).cle)); toast("Retiré de vos coups de cœur."); history.back(); };
   // pochette depuis Spotify si elle manque
@@ -502,11 +526,11 @@ async function vueReglages() {
           for (const nom of Object.keys(zip.files)) if (/Streaming_?History.*\.json$/i.test(nom) && !/Video/i.test(nom)) textes.push(await zip.files[nom].async("string"));
         } else textes.push(await f.text());
       }
-      const { ecoutes, ignores } = lireExport(textes);
+      const { ecoutes, ignores, plages } = lireExport(textes);
       if (!ecoutes.length) { z.innerHTML = `<div class="erreur">Aucune écoute trouvée. Choisissez le ZIP envoyé par Spotify, ou les fichiers « Streaming_History_Audio ».</div>`; return; }
       z.textContent = `${virg(ecoutes.length)} écoutes lues, enregistrement…`;
-      const n = await enregistrerEcoutes(ecoutes, (i, t) => { z.textContent = `Enregistrement : ${i} mois sur ${t}…`; });
-      z.innerHTML = `<b>Import terminé.</b> ${virg(n)} écoutes ajoutées (${virg(ecoutes.length - n)} déjà présentes, ${virg(ignores)} ignorées : moins de 30 secondes, podcasts ou vidéos).`;
+      const { ajouts: n, remplacees } = await enregistrerEcoutes(ecoutes, (i, t) => { z.textContent = `Enregistrement : ${i} mois sur ${t}…`; }, plages);
+      z.innerHTML = `<b>Import terminé.</b> ${virg(n)} écoutes ajoutées (${virg(ecoutes.length - n)} déjà présentes, ${virg(ignores)} ignorées : moins de 30 secondes, podcasts ou vidéos).${remplacees ? ` ${virg(remplacees)} écoutes notées au fil de l'eau ont été remplacées par celles de l'export, pour éviter les doublons.` : ""}`;
     } catch (er) { z.innerHTML = `<div class="erreur">Import interrompu : ${esc(er.message)}</div>`; }
   };
 }
