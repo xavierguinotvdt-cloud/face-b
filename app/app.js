@@ -209,16 +209,27 @@ async function enregistrerEcoutes(toutes, progres, plages = []) {
   return { ajouts, remplacees };
 }
 // dernières écoutes (Spotify n'en donne que 50 : à ouvrir au moins une fois par jour, ou voir la synchro automatique)
+// Spotify publie parfois une écoute en retard, avec une heure plus ancienne que la dernière reçue :
+// on relit donc toujours les 50 dernières, les doublons étant écartés à l'enregistrement.
 async function synchroRecentes() {
   if (!spConnecte()) return 0;
-  const apres = lsGet("fb-sp-apres") || 0;
-  const r = await sp(`/me/player/recently-played?limit=50${apres ? "&after=" + apres : ""}`);
-  const items = r?.items || []; if (!items.length) return 0;
-  const ecoutes = lireRecentes(items);
-  const { ajouts: n } = await enregistrerEcoutes(ecoutes);
-  lsSet("fb-sp-apres", Math.max(...items.map((x) => Date.parse(x.played_at))));
+  synchroRecentes.t = Date.now();
+  const items = (await sp("/me/player/recently-played?limit=50"))?.items || [];
+  const jour = new Date().toDateString(); const dates = items.map((x) => Date.parse(x.played_at));
+  S.releve = { auj: dates.filter((d) => new Date(d).toDateString() === jour).length, total: items.length, derniere: dates.length ? Math.max(...dates) : null };
+  if (!items.length) { await chargerHistorique(); return 0; }
+  const { ajouts: n } = await enregistrerEcoutes(lireRecentes(items));
+  lsSet("fb-sp-apres", S.releve.derniere);
   return n;
 }
+// relève les écoutes et rafraîchit la page affichée, y compris avec celles ajoutées par la synchronisation automatique
+async function relever() {
+  const avant = S.ix.ecoutes.length; const n = await synchroRecentes();
+  if (n) toast(`${n} nouvelle${n > 1 ? "s" : ""} écoute${n > 1 ? "s" : ""} ajoutée${n > 1 ? "s" : ""} au journal.`);
+  if (S.ix.ecoutes.length !== avant && ["journal", "stats", "jour", "bilan", "habitudes"].includes(route().v) && !["INPUT", "SELECT"].includes(document.activeElement?.tagName)) rendre();
+}
+// l'appli installée reste souvent ouverte en arrière-plan : on relève aussi quand on y revient
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && S.moi && spConnecte() && Date.now() - (synchroRecentes.t || 0) > 3 * 60000) relever().catch((e) => console.warn(e.message)); });
 
 // ================= CONNEXION =================
 function vueConnexion(mode = "connexion") {
@@ -297,7 +308,7 @@ async function demarrer() {
   envois("a", "recus"); envois("de", "envoyes");
   P.majDeux(); P.majGouts();
   rendre();
-  synchroRecentes().then((n) => { if (n) { toast(`${n} nouvelle${n > 1 ? "s" : ""} écoute${n > 1 ? "s" : ""} ajoutée${n > 1 ? "s" : ""} au journal.`); if (["journal", "stats"].includes(route().v)) rendre(); } }).catch((e) => console.warn(e));
+  relever().catch((e) => console.warn(e.message));
 }
 
 const P = creerPages({ S, $app, db, sp, spConnecte, esc, virg, dateFr, heureFr, ilYa, svg, couleur, entete, boutonReglages, nav, toast, lsGet, lsSet, cleMorceau, nomDe, autres, rendre: () => rendre() });
@@ -505,7 +516,7 @@ function vueCarnet() {
 const bascule = (id, titre, texte, on) => `<label class="bascule"><span><b class="petit" style="display:block">${titre}</b><span class="petit doux">${texte}</span></span><input type="checkbox" id="${id}" ${on ? "checked" : ""}></label>`;
 function autoSync() {
   const d = S.sync || {}; const l = d.synchros || [];
-  return `${bascule("bauto", "Synchronisation automatique", "Vos écoutes rejoignent le journal toutes les 2 heures environ, même appli fermée.", d.auto !== false)}
+  return `${bascule("bauto", "Synchronisation automatique", "Vos écoutes rejoignent le journal plusieurs fois par jour, même appli fermée.", d.auto !== false)}
     ${l.length ? `<div class="petit">${l.slice(0, 4).map((x) => `<div class="ligne ecart"><span>${esc(new Date(x.t).toLocaleString("fr-FR", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }))}</span><span class="doux">${x.n ? `+ ${x.n} écoute${x.n > 1 ? "s" : ""}` : "rien de nouveau"}</span></div>`).join("")}</div>` : `<p class="mini pale" style="margin:0">Pas encore de passage automatique. En attendant, ouvrez Face B au moins une fois par jour : Spotify ne garde que les 50 dernières écoutes.</p>`}`;
 }
 async function vueReglages() {
@@ -513,7 +524,7 @@ async function vueReglages() {
   const admin = (S.user.email || "").toLowerCase() === ADMIN_EMAIL;
   const sync = lsGet("fb-sp-apres");
   $app.innerHTML = `<div class="contenu">${entete("Réglages", `<a class="btn" href="#/" style="padding:0 12px">${svg("retour", 18)}</a>`)}
-    <div class="carte"><b>Spotify</b>${S.sync?.erreur && !spConnecte() ? `<div class="erreur">Spotify demande de vous reconnecter pour reprendre la synchronisation.</div>` : ""}${spConnecte() ? `<p class="petit doux" style="margin:0">Connecté. Vos nouvelles écoutes s'ajoutent au journal à chaque ouverture de l'appli${sync ? ` (dernière : ${esc(new Date(sync).toLocaleString("fr-FR"))})` : ""}. </p>${autoSync()}<div class="ligne" style="flex-wrap:wrap"><button class="btn" id="spsync">Ajouter mes dernières écoutes</button><button class="btn" id="spdec">Déconnecter Spotify</button></div>` : `<p class="petit doux" style="margin:0">Pour ajouter les morceaux de FIP à votre playlist et suivre vos écoutes.</p><button class="btn plein" id="spcon">Connecter mon compte Spotify</button>`}</div>
+    <div class="carte"><b>Spotify</b>${S.sync?.erreur && !spConnecte() ? `<div class="erreur">Spotify demande de vous reconnecter pour reprendre la synchronisation.</div>` : ""}${spConnecte() ? `<p class="petit doux" style="margin:0">Connecté. Vos nouvelles écoutes s'ajoutent au journal à chaque ouverture de l'appli${sync ? ` (dernière : ${esc(new Date(sync).toLocaleString("fr-FR"))})` : ""}. </p>${autoSync()}<div class="ligne" style="flex-wrap:wrap"><button class="btn" id="spsync">Ajouter mes dernières écoutes</button><button class="btn" id="spdec">Déconnecter Spotify</button></div>${S.releve ? `<p class="mini doux" style="margin:0">Dernier relevé : Spotify annonce ${S.releve.auj} écoute${S.releve.auj > 1 ? "s" : ""} aujourd'hui${S.releve.derniere ? `, la plus récente le ${esc(new Date(S.releve.derniere).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }))}` : ""}. Un morceau passé avant la fin peut manquer.</p>` : ""}` : `<p class="petit doux" style="margin:0">Pour ajouter les morceaux de FIP à votre playlist et suivre vos écoutes.</p><button class="btn plein" id="spcon">Connecter mon compte Spotify</button>`}</div>
     <div class="carte"><b>Importer mon historique Spotify</b><p class="petit doux" style="margin:0">Le fichier ZIP de l'« historique de streaming étendu », ou les fichiers « Streaming_History_Audio_….json » qu'il contient. Vous pouvez réimporter sans créer de doublons.</p>
       <label class="btn plein" style="cursor:pointer">Choisir le fichier<input id="fic" type="file" accept=".zip,.json,application/json,application/zip" multiple hidden></label><div id="imp" class="petit"></div>
       <p class="mini pale" style="margin:0">Journal : ${virg(S.ix.ecoutes.length)} écoutes enregistrées${S.ix.ecoutes.length ? `, du ${esc(dateFr(S.ix.ecoutes[0][0]))} au ${esc(dateFr(S.ix.ecoutes.at(-1)[0]))}` : ""}. Il reste personnel : seuls vous et vos statistiques le voyez.</p></div>

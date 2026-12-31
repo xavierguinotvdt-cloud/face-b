@@ -1,7 +1,8 @@
 name: Synchronisation des écoutes
 on:
   schedule:
-    - cron: "17 */2 * * *"
+    # GitHub saute une partie des passages prévus : on en demande donc plus que nécessaire
+    - cron: "11,41 * * * *"
   workflow_dispatch:
 permissions:
   contents: read
