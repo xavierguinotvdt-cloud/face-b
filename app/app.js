@@ -226,7 +226,7 @@ async function synchroRecentes() {
 async function relever() {
   const avant = S.ix.ecoutes.length; const n = await synchroRecentes();
   if (n) toast(`${n} nouvelle${n > 1 ? "s" : ""} écoute${n > 1 ? "s" : ""} ajoutée${n > 1 ? "s" : ""} au journal.`);
-  if (S.ix.ecoutes.length !== avant && ["journal", "stats", "jour", "bilan", "habitudes"].includes(route().v) && !["INPUT", "SELECT"].includes(document.activeElement?.tagName)) rendre();
+  if (S.ix.ecoutes.length !== avant && ["journal", "stats", "jour", "bilan", "habitudes"].includes(route().v) && !(["INPUT", "SELECT"].includes(document.activeElement?.tagName) && document.activeElement.value)) rendre();
 }
 // l'appli installée reste souvent ouverte en arrière-plan : on relève aussi quand on y revient
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && S.moi && spConnecte() && Date.now() - (synchroRecentes.t || 0) > 3 * 60000) relever().catch((e) => console.warn(e.message)); });
