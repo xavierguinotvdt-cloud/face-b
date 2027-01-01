@@ -77,6 +77,24 @@ export function creerPages(o) {
     }
     garder("fb-bio-" + idArtiste, v); return v;
   }
+  // genres : Wikidata, car Spotify ne les fournit plus ; l'artiste est retrouvé par son identifiant Spotify
+  async function genresArtistes(noms) {
+    const W = "https://www.wikidata.org/w/api.php?format=json&origin=*&"; const par = new Map();
+    for (const nom of noms) {
+      const a = await artisteSpotify(nom); if (!a) continue;
+      let ids = garde("fb-ge-" + a.id, 60);
+      if (!ids) {
+        const q = (await json(`${W}action=query&list=search&srprop=&srsearch=${encodeURIComponent("haswbstatement:P1902=" + a.id)}`)).query?.search?.[0]?.title;
+        ids = q ? ((await json(`${W}action=wbgetclaims&entity=${q}&property=P136`)).claims?.P136 || []).filter((c) => c.rank !== "deprecated").map((c) => c.mainsnak?.datavalue?.value?.id).filter(Boolean) : [];
+        garder("fb-ge-" + a.id, ids);
+      }
+      if (ids.length) par.set(nom, [...new Set(ids)]);
+    }
+    const noms_ = lsGet("fb-genres-noms") || {}; const manque = [...new Set([...par.values()].flat())].filter((i) => !noms_[i]);
+    for (let i = 0; i < manque.length; i += 50) { const e = (await json(`${W}action=wbgetentities&ids=${manque.slice(i, i + 50).join("%7C")}&props=labels&languages=fr&languagefallback=1`)).entities || {}; for (const [id, x] of Object.entries(e)) { const l = x.labels?.fr?.value; if (l) noms_[id] = l[0].toUpperCase() + l.slice(1); } }
+    lsSet("fb-genres-noms", noms_);
+    return new Map([...par].map(([n, ids]) => [n, ids.map((i) => noms_[i]).filter(Boolean)]).filter((x) => x[1].length));
+  }
   function court(t, max = 480) { const p = t.split("\n")[0]; if (p.length <= max) return p; const c = p.slice(0, max); const i = c.lastIndexOf(". "); return i > 150 ? c.slice(0, i + 1) : c.slice(0, c.lastIndexOf(" ")) + "…"; }
 
   // ---------- page artiste ----------
@@ -310,5 +328,5 @@ export function creerPages(o) {
     };
   }
 
-  return { vues: { artiste: vueArtiste, disco: vueDisco, album: vueAlbum, albumde: vueAlbumDe, jour: vueJour, deux: vueDeux, pourtoi: vuePourToi, envoyer: vueEnvoyer, bilan: vueBilan, habitudes: vueHabitudes, gouts: vueGouts, retrouvailles: vueRetrouvailles }, ongletsJournal, ongletsStats, ongletsCarnet, nonLus, majDeux, majGouts, partagerGouts, lienArtiste, refGouts, refSp };
+  return { vues: { artiste: vueArtiste, disco: vueDisco, album: vueAlbum, albumde: vueAlbumDe, jour: vueJour, deux: vueDeux, pourtoi: vuePourToi, envoyer: vueEnvoyer, bilan: vueBilan, habitudes: vueHabitudes, gouts: vueGouts, retrouvailles: vueRetrouvailles }, ongletsJournal, ongletsStats, ongletsCarnet, nonLus, majDeux, majGouts, partagerGouts, genresArtistes, lienArtiste, refGouts, refSp };
 }

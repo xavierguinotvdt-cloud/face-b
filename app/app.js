@@ -471,7 +471,7 @@ async function vueStats() {
       <div class="barres" role="img" aria-label="Heures d'écoute : ${serie.map(([l, h]) => l + " " + virg(h) + " h").join(", ")}">${serie.map(([l, h]) => `<div><i class="${h === max ? "max" : ""}" style="height:${Math.max(2, Math.round(h / max * 78))}px"></i><span>${l}</span></div>`).join("")}</div></div>
     <div><div class="surtitre">Artistes les plus écoutés</div>${st.artistes.map((a, i) => `<a class="rang" href="${P.lienArtiste(a.nom)}"><span class="n">${i + 1}</span><span class="x">${esc(a.nom)}</span><span class="mini doux">${virg(a.ms / 3.6e6, a.ms < 3.6e7 ? 1 : 0)} h</span></a>`).join("")}</div>
     <div><div class="surtitre">Morceaux les plus écoutés</div>${st.morceaux.map((m, i) => `<a class="rang" href="#/f/${encodeURIComponent(m.id)}"><span class="n">${i + 1}</span><span class="x">${esc(m.t)} <span class="doux">· ${esc(m.a)}</span></span><span class="mini doux">${virg(m.n)}</span></a>`).join("")}</div>
-    <div class="cadre" id="genres"><div class="ligne ecart"><b>Genres</b><button class="btn" id="vgenres" ${spConnecte() ? "" : "disabled"}>Calculer</button></div><p class="mini pale" style="margin:0">${spConnecte() ? "D'après les genres que Spotify donne aux 10 artistes les plus écoutés." : "Connectez Spotify dans les réglages pour voir les genres."}</p></div>
+    <div class="cadre" id="genres"><div class="ligne ecart"><b>Genres</b><button class="btn" id="vgenres" ${spConnecte() ? "" : "disabled"}>Calculer</button></div><p class="mini pale" style="margin:0">${spConnecte() ? "D'après les genres que Wikidata donne à vos 10 artistes les plus écoutés." : "Connectez Spotify dans les réglages pour voir les genres."}</p></div>
     <div class="surtitre">Retrouvailles</div>
     <div class="retro">
       <div style="background:#2b1a12;border:1px solid #5a2e1c"><span class="mini" style="color:var(--or);font-weight:600">Il y a un an, à quelques jours près</span><span class="petit">${rt.ilYaUnAn ? `Vous écoutiez surtout <b>${esc(rt.ilYaUnAn.nom)}</b> (${rt.ilYaUnAn.n} écoute${rt.ilYaUnAn.n > 1 ? "s" : ""})` : "Rien dans le journal à cette date."}</span>${rt.ilYaUnAn ? `<a class="petit" href="${P.lienArtiste(rt.ilYaUnAn.nom)}">Réécouter</a>` : ""}</div>
@@ -483,19 +483,15 @@ async function vueStats() {
   if (g) g.onclick = async () => {
     g.disabled = true; g.textContent = "Calcul…";
     try {
-      const cache = lsGet("fb-genres") || {}; const compte = new Map();
-      for (const a of st.artistes) {
-        if (!cache[a.nom]) { const r = await sp(`/search?type=artist&limit=1&q=${encodeURIComponent(a.nom)}`); cache[a.nom] = r?.artists?.items?.[0]?.genres || []; }
-        for (const gn of cache[a.nom]) compte.set(gn, (compte.get(gn) || 0) + a.ms);
-      }
-      lsSet("fb-genres", cache);
-      S.genres = { an: S.an, l: [...compte.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8) }; afficherGenres(S.genres.l);
+      localStorage.removeItem("fb-genres"); const compte = new Map(); const par = await P.genresArtistes(st.artistes.map((a) => a.nom));
+      for (const a of st.artistes) for (const gn of par.get(a.nom) || []) compte.set(gn, (compte.get(gn) || 0) + a.ms);
+      S.genres = { an: S.an, n: par.size, sur: st.artistes.length, l: [...compte.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8) }; afficherGenres(S.genres.l);
     } catch (e) { toast(e.message); g.disabled = false; g.textContent = "Calculer"; }
   };
 }
 function afficherGenres(l) {
   const z = document.getElementById("genres"); if (!z) return;
-  z.innerHTML = `<b>Genres</b>${l.length ? `<div class="pastilles" style="flex-wrap:wrap">${l.map(([gn]) => `<span class="pastille" style="display:inline-flex;align-items:center;min-height:36px;cursor:default">${esc(gn)}</span>`).join("")}</div>` : `<p class="mini pale" style="margin:0">Spotify ne donne pas de genre pour ces artistes.</p>`}<p class="mini pale" style="margin:0">Genres attribués par Spotify aux 10 artistes les plus écoutés, du plus au moins présent.</p>`;
+  z.innerHTML = `<b>Genres</b>${l.length ? `<div class="pastilles" style="flex-wrap:wrap">${l.map(([gn]) => `<span class="pastille" style="display:inline-flex;align-items:center;min-height:36px;cursor:default">${esc(gn)}</span>`).join("")}</div>` : `<p class="mini pale" style="margin:0">Aucun genre trouvé pour ces artistes.</p>`}<p class="mini pale" style="margin:0">Du plus au moins présent. Artistes les plus écoutés pris en compte : ${S.genres.n} sur ${S.genres.sur}. Source : Wikidata.</p>`;
 }
 
 // ================= CARNET =================
